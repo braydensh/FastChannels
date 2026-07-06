@@ -1346,6 +1346,164 @@ def stirr_segment_proxy():
 
 
 
+# ── Plex manifest proxy ──────────────────────────────────────────────────────
+# Plex variant URLs embed an encrypted session blob that regularly pushes the
+# playlist line past 4096 characters.  FFmpeg's HLS demuxer (all versions)
+# reads playlist lines into fixed MAX_URL_SIZE (4096-byte) buffers and
+# silently truncates longer lines, so every ffmpeg-based consumer (Jellyfin,
+# Threadfin, xTeVe, Channels DVR) sends a corrupted variant URL upstream and
+# gets HTTP 400 on every variant — "Output file does not contain any stream".
+#
+# Fix: never let an HLS client parse the long variant line.  Resolve the
+# master server-side, pick the best-bandwidth variant, cache the variant URL
+# in Redis (all gunicorn workers must share ONE Plex playback session — each
+# master fetch mints a new session whose EXT-X-MEDIA-SEQUENCE restarts, and
+# mixed sessions cause backward sequence jumps → stutter), and serve the
+# variant playlist body from this short local URL.  Segment URLs inside Plex
+# variants are absolute CDN URLs well under 4 KB and pass through untouched.
+
+_PLEX_VARIANT_REDIS_KEY_PREFIX = 'plex_variant:'
+_PLEX_PROXY_SESSION = _requests.Session()
+_PLEX_PROXY_SESSION.headers.update({'User-Agent': _BROWSER_UA})
+
+
+def _plex_variant_key(channel_id: int) -> str:
+    return f'{_PLEX_VARIANT_REDIS_KEY_PREFIX}{channel_id}'
+
+
+def _plex_fetch_variant(master_url: str, channel) -> tuple[str, '_requests.Response'] | None:
+    """Resolve master → best variant → fetch variant content.
+
+    The variant URL is cached in Redis so all workers share one Plex session.
+    Evicted on fetch failure or a frozen-session (stale snapshot) detection.
+    """
+    rdb = _custom_variant_redis()
+    rkey = _plex_variant_key(channel.id)
+
+    variant_url = rdb.get(rkey) if rdb else None
+    if variant_url:
+        try:
+            r = _PLEX_PROXY_SESSION.get(variant_url, timeout=10)
+            if r.status_code == 200 and not _variant_is_stale(channel.id, _last_segment_url(r.text)):
+                return variant_url, r
+        except Exception:
+            pass
+        logger.debug('[plex-proxy] cached variant expired/stale for channel %d, re-resolving', channel.id)
+        try:
+            if rdb:
+                rdb.delete(rkey)
+        except Exception:
+            pass
+        _CUSTOM_LAST_FRESH_SEG.pop(channel.id, None)
+
+    try:
+        master_r = _PLEX_PROXY_SESSION.get(master_url, timeout=10)
+        master_r.raise_for_status()
+    except Exception as e:
+        logger.warning('[plex-proxy] master fetch failed for channel %d: %s', channel.id, e)
+        return None
+
+    # Refresh the resolution/codec badge off this same master fetch (free —
+    # summary-guarded, writes at most once per actual resolution change).
+    from flask import current_app as _ca
+    _refresh_stream_info_async(
+        _ca._get_current_object(), channel.id, channel.stream_info, master_r.text,
+    )
+
+    best = _distro_pick_best_variant(master_r.text, master_r.url)
+    if not best:
+        logger.warning('[plex-proxy] no variants in master for channel %d', channel.id)
+        return None
+
+    try:
+        r = _PLEX_PROXY_SESSION.get(best, timeout=10)
+        r.raise_for_status()
+    except Exception as e:
+        logger.warning('[plex-proxy] variant fetch failed for channel %d: %s', channel.id, e)
+        return None
+
+    if rdb:
+        try:
+            rdb.set(rkey, best, ex=7200)
+        except Exception:
+            pass
+    fresh_seg = _last_segment_url(r.text)
+    if fresh_seg:
+        _CUSTOM_LAST_FRESH_SEG[channel.id] = (fresh_seg, _time.monotonic())
+    return best, r
+
+
+@play_bp.route('/play/plex/<channel_id>/proxy.m3u8')
+def plex_manifest_proxy(channel_id: str):
+    """Serve the best Plex variant playlist from a short local URL.
+
+    Keeps ffmpeg's fixed 4096-byte playlist-line buffer away from Plex's
+    >4 KB tokenized variant URLs.  Clients poll this URL for live refreshes;
+    the Redis-cached variant keeps them on one stable Plex session.
+    """
+    from urllib.parse import unquote as _unquote
+
+    raw_id = _unquote(channel_id)
+    channel = (
+        Channel.query
+        .join(Source)
+        .filter(Source.name == 'plex', Channel.source_channel_id == raw_id)
+        .first()
+    )
+    if not channel:
+        abort(404)
+
+    scraper_cls = registry.get('plex')
+    if not scraper_cls:
+        return _unavailable_response()
+    scraper = scraper_cls(config=channel.source.config or {})
+    try:
+        master_url = scraper.resolve(channel.stream_url)
+    except StreamDeadError as e:
+        logger.error('[plex-proxy] channel confirmed dead for %s: %s', raw_id[:40], e)
+        trigger_channel_auto_disable(channel.id, 'Dead')
+        return _gone_response()
+    except Exception as e:
+        logger.warning('[plex-proxy] resolve failed for %s: %s', raw_id[:40], e)
+        return _unavailable_response()
+    finally:
+        # resolve() may refresh the Plex auth token — persist like play() does.
+        if scraper._pending_config_updates:
+            try:
+                persist_source_config_updates(channel.source_id, scraper._pending_config_updates)
+            except Exception:
+                pass
+        if getattr(scraper, '_pending_cache_updates', None):
+            try:
+                persist_source_cache_updates(channel.source_id, scraper._pending_cache_updates)
+            except Exception:
+                pass
+
+    if not master_url or not master_url.startswith(('http://', 'https://')):
+        return _unavailable_response()
+
+    result = _plex_fetch_variant(master_url, channel)
+    if result is None:
+        return _unavailable_response()
+
+    best_variant, variant_r = result
+
+    # Plex variant playlists carry absolute segment URLs; absolutize
+    # defensively in case a channel ever emits relative references.
+    lines = []
+    for line in variant_r.text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith('#') and not stripped.startswith(('http://', 'https://')):
+            line = urljoin(best_variant, stripped)
+        lines.append(line)
+
+    return Response(
+        '\n'.join(lines),
+        mimetype='application/vnd.apple.mpegurl',
+        headers={'Cache-Control': 'no-cache'},
+    )
+
+
 @play_bp.route('/play/custom/<channel_id>/proxy.m3u8')
 def custom_manifest_proxy(channel_id: str):
     """
@@ -2001,6 +2159,17 @@ def play(source_name: str, channel_id: str):
         encoded_id = _quote(channel.source_channel_id, safe='')
         return redirect(
             f"{request.host_url.rstrip('/')}/play/samsung/{encoded_id}/proxy.m3u8?via=play",
+            302,
+        )
+
+    # Plex variant URLs embed a >4 KB session blob that ffmpeg's HLS demuxer
+    # truncates at MAX_URL_SIZE (4096) → HTTP 400 on every variant.  Serve the
+    # best variant from a short local proxy URL instead (see plex_manifest_proxy).
+    if source_name == 'plex':
+        from urllib.parse import quote as _quote
+        encoded_id = _quote(channel.source_channel_id, safe='')
+        return redirect(
+            f"{request.host_url.rstrip('/')}/play/plex/{encoded_id}/proxy.m3u8",
             302,
         )
 

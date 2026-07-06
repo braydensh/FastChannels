@@ -1371,11 +1371,51 @@ def _plex_variant_key(channel_id: int) -> str:
     return f'{_PLEX_VARIANT_REDIS_KEY_PREFIX}{channel_id}'
 
 
-def _plex_fetch_variant(master_url: str, channel) -> tuple[str, '_requests.Response'] | None:
-    """Resolve master → best variant → fetch variant content.
+def _plex_resolve_master(channel) -> 'str | None':
+    """
+    Resolve the channel's master URL via the Plex scraper (auth + tune).
 
-    The variant URL is cached in Redis so all workers share one Plex session.
-    Evicted on fetch failure or a frozen-session (stale snapshot) detection.
+    EXPENSIVE: every call mints a new Plex playback session.  Callers must
+    only invoke this on variant-cache miss, fetch failure, or staleness —
+    never per manifest poll, or the session churn freezes live playback.
+    May raise StreamDeadError (propagated for auto-disable handling).
+    """
+    scraper_cls = registry.get('plex')
+    if not scraper_cls:
+        return None
+    scraper = scraper_cls(config=channel.source.config or {})
+    try:
+        master_url = scraper.resolve(channel.stream_url)
+    except StreamDeadError:
+        raise
+    except Exception as e:
+        logger.warning('[plex-proxy] resolve failed for channel %d: %s', channel.id, e)
+        return None
+    finally:
+        # resolve() may refresh the Plex auth token — persist like play() does.
+        if scraper._pending_config_updates:
+            try:
+                persist_source_config_updates(channel.source_id, scraper._pending_config_updates)
+            except Exception:
+                pass
+        if getattr(scraper, '_pending_cache_updates', None):
+            try:
+                persist_source_cache_updates(channel.source_id, scraper._pending_cache_updates)
+            except Exception:
+                pass
+    if not master_url or not master_url.startswith(('http://', 'https://')):
+        return None
+    return master_url
+
+
+def _plex_fetch_variant(channel) -> 'tuple[str, _requests.Response] | None':
+    """
+    Fetch the channel's variant playlist.
+
+    Fast path (every poll): GET the Redis-cached variant URL — one upstream
+    round-trip, one stable Plex session kept alive by the polling itself.
+    Slow path (tune-in / failure / frozen session): resolve a fresh master,
+    pick the best variant, cache it.  May raise StreamDeadError.
     """
     rdb = _custom_variant_redis()
     rkey = _plex_variant_key(channel.id)
@@ -1388,13 +1428,18 @@ def _plex_fetch_variant(master_url: str, channel) -> tuple[str, '_requests.Respo
                 return variant_url, r
         except Exception:
             pass
-        logger.debug('[plex-proxy] cached variant expired/stale for channel %d, re-resolving', channel.id)
+        logger.info('[plex-proxy] cached variant expired/stale for channel %d, re-resolving', channel.id)
         try:
             if rdb:
                 rdb.delete(rkey)
         except Exception:
             pass
         _CUSTOM_LAST_FRESH_SEG.pop(channel.id, None)
+
+    # Slow path — mints a new Plex session.
+    master_url = _plex_resolve_master(channel)
+    if not master_url:
+        return None
 
     try:
         master_r = _PLEX_PROXY_SESSION.get(master_url, timeout=10)
@@ -1435,11 +1480,13 @@ def _plex_fetch_variant(master_url: str, channel) -> tuple[str, '_requests.Respo
 
 @play_bp.route('/play/plex/<channel_id>/proxy.m3u8')
 def plex_manifest_proxy(channel_id: str):
-    """Serve the best Plex variant playlist from a short local URL.
+    """
+    Serve the best Plex variant playlist from a short local URL.
 
-    Keeps ffmpeg's fixed 4096-byte playlist-line buffer away from Plex's
-    >4 KB tokenized variant URLs.  Clients poll this URL for live refreshes;
-    the Redis-cached variant keeps them on one stable Plex session.
+    Keeps HLS clients' fixed 4096-byte playlist-line buffers (ffmpeg
+    MAX_URL_SIZE) away from Plex's >4 KB tokenized variant URLs.  Clients
+    poll this URL for live refreshes; the fast path is a single upstream
+    variant GET against one Redis-shared Plex session.
     """
     from urllib.parse import unquote as _unquote
 
@@ -1453,36 +1500,12 @@ def plex_manifest_proxy(channel_id: str):
     if not channel:
         abort(404)
 
-    scraper_cls = registry.get('plex')
-    if not scraper_cls:
-        return _unavailable_response()
-    scraper = scraper_cls(config=channel.source.config or {})
     try:
-        master_url = scraper.resolve(channel.stream_url)
+        result = _plex_fetch_variant(channel)
     except StreamDeadError as e:
         logger.error('[plex-proxy] channel confirmed dead for %s: %s', raw_id[:40], e)
         trigger_channel_auto_disable(channel.id, 'Dead')
         return _gone_response()
-    except Exception as e:
-        logger.warning('[plex-proxy] resolve failed for %s: %s', raw_id[:40], e)
-        return _unavailable_response()
-    finally:
-        # resolve() may refresh the Plex auth token — persist like play() does.
-        if scraper._pending_config_updates:
-            try:
-                persist_source_config_updates(channel.source_id, scraper._pending_config_updates)
-            except Exception:
-                pass
-        if getattr(scraper, '_pending_cache_updates', None):
-            try:
-                persist_source_cache_updates(channel.source_id, scraper._pending_cache_updates)
-            except Exception:
-                pass
-
-    if not master_url or not master_url.startswith(('http://', 'https://')):
-        return _unavailable_response()
-
-    result = _plex_fetch_variant(master_url, channel)
     if result is None:
         return _unavailable_response()
 
@@ -2163,7 +2186,7 @@ def play(source_name: str, channel_id: str):
         )
 
     # Plex variant URLs embed a >4 KB session blob that ffmpeg's HLS demuxer
-    # truncates at MAX_URL_SIZE (4096) → HTTP 400 on every variant.  Serve the
+    # truncates at MAX_URL_SIZE (4096) -> HTTP 400 on every variant.  Serve the
     # best variant from a short local proxy URL instead (see plex_manifest_proxy).
     if source_name == 'plex':
         from urllib.parse import quote as _quote

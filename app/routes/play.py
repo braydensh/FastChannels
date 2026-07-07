@@ -1371,6 +1371,25 @@ def _plex_variant_key(channel_id: int) -> str:
     return f'{_PLEX_VARIANT_REDIS_KEY_PREFIX}{channel_id}'
 
 
+# SSAI manifests legitimately pause for tens of seconds while the stitcher
+# makes ad decisions at splice boundaries; the generic 30s detector reads
+# that pause as session death and forces a needless (client-killing) session
+# transition.  Calibrated: only a manifest frozen well past any observed
+# splice pause is treated as a dead session.
+_PLEX_VARIANT_STALE_AFTER = 90.0
+
+
+def _plex_variant_is_stale(channel_id: int, last_seg: 'str | None') -> bool:
+    if not last_seg:
+        return False
+    now = _time.monotonic()
+    prev = _CUSTOM_LAST_FRESH_SEG.get(channel_id)
+    if not prev or prev[0] != last_seg:
+        _CUSTOM_LAST_FRESH_SEG[channel_id] = (last_seg, now)
+        return False
+    return (now - prev[1]) > _PLEX_VARIANT_STALE_AFTER
+
+
 def _plex_resolve_master(channel) -> 'str | None':
     """
     Resolve the channel's master URL via the Plex scraper (auth + tune).
@@ -1422,12 +1441,21 @@ def _plex_fetch_variant(channel) -> 'tuple[str, _requests.Response] | None':
 
     variant_url = rdb.get(rkey) if rdb else None
     if variant_url:
-        try:
-            r = _PLEX_PROXY_SESSION.get(variant_url, timeout=10)
-            if r.status_code == 200 and not _variant_is_stale(channel.id, _last_segment_url(r.text)):
-                return variant_url, r
-        except Exception:
-            pass
+        # Retry once before condemning the session: a single CDN timeout or
+        # 5xx is routine and must not trigger a client-killing transition.
+        r = None
+        for attempt in (1, 2):
+            try:
+                resp = _PLEX_PROXY_SESSION.get(variant_url, timeout=10)
+                if resp.status_code == 200:
+                    r = resp
+                    break
+            except Exception:
+                pass
+            if attempt == 1:
+                _time.sleep(1.0)
+        if r is not None and not _plex_variant_is_stale(channel.id, _last_segment_url(r.text)):
+            return variant_url, r
         logger.info('[plex-proxy] cached variant expired/stale for channel %d, session will be re-resolved on next poll', channel.id)
         try:
             if rdb:

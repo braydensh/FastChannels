@@ -1428,13 +1428,22 @@ def _plex_fetch_variant(channel) -> 'tuple[str, _requests.Response] | None':
                 return variant_url, r
         except Exception:
             pass
-        logger.info('[plex-proxy] cached variant expired/stale for channel %d, re-resolving', channel.id)
+        logger.info('[plex-proxy] cached variant expired/stale for channel %d, session will be re-resolved on next poll', channel.id)
         try:
             if rdb:
                 rdb.delete(rkey)
         except Exception:
             pass
         _CUSTOM_LAST_FRESH_SEG.pop(channel.id, None)
+        # Session transition: do NOT hand the incoming consumer a brand-new
+        # session.  A fresh session's EXT-X-MEDIA-SEQUENCE restarts/regresses
+        # (observed live: -50 after a mid-flight re-resolve), and an attached
+        # HLS client that has already consumed higher sequence numbers stalls
+        # for minutes waiting to "catch up".  Fail this poll with 503 instead:
+        # the client's reload errors out, its supervisor (Threadfin/xTeVe/
+        # Jellyfin) respawns it, and the fresh consumer tunes into the new
+        # session cleanly through the normal slow path below.
+        return None
 
     # Slow path — mints a new Plex session.
     master_url = _plex_resolve_master(channel)
